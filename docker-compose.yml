@@ -1,0 +1,20 @@
+services:
+  voiceeco:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: voiceeco-app
+    ports:
+      - "3000:3000"
+    environment:
+      - NODE_ENV=production
+      - PORT=3000
+      - GEMINI_API_KEY=${GEMINI_API_KEY:-}
+      - APP_URL=${APP_URL:-http://localhost:3000}
+      - SQLITE_DB_PATH=/app/data/voiceeco.db
+    volumes:
+      - voiceeco_data:/app/data
+    restart: unless-stopped
+
+volumes:
+  voiceeco_data:

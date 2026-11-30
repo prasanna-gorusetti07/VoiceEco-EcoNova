@@ -1,0 +1,6 @@
+{
+  "name": "VoiceEco",
+  "description": "Your Voice. Your Community. A Cleaner Tomorrow. Multilingual citizen waste reporting in Telugu, Hindi, and English with AI image waste verification and municipal tracking by Team EcoNova.",
+  "requestFramePermissions": ["microphone", "geolocation"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
