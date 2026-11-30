@@ -3,6 +3,7 @@ import type {
   ComplaintLanguage,
   ComplaintRecord,
   ComplaintStatus,
+  DatasetMetrics,
   HealthResponse,
   StatsResponse,
   WasteAnalysisResult,
@@ -63,22 +64,54 @@ export async function fetchHealth(): Promise<HealthResponse> {
   return (await res.json()) as HealthResponse;
 }
 
+const inFlightAnalysisRequests = new Map<string, Promise<WasteAnalysisResult>>();
+
 export async function analyzeWastePhoto(
   imageData: string,
 ): Promise<WasteAnalysisResult> {
-  const res = await fetch('/api/analyze-waste', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ imageData }),
-  });
-
-  const payload = (await res.json()) as WasteAnalysisResult & { error?: string };
-  if (!res.ok) {
-    throw new Error(
-      payload.error || 'AI vision analysis failed. Please try again or upload a clearer photo.',
-    );
+  const existing = inFlightAnalysisRequests.get(imageData);
+  if (existing) {
+    return existing;
   }
-  return payload;
+
+  const requestPromise = (async () => {
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 26_000);
+
+    try {
+      const res = await fetch('/api/analyze-waste', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ imageData }),
+        signal: controller.signal,
+      });
+
+      const payload = (await res.json()) as WasteAnalysisResult & {
+        error?: string;
+        code?: string;
+      };
+      if (!res.ok) {
+        throw new Error(
+          payload.error ||
+            'AI vision analysis service is currently unavailable. Please try again later.',
+        );
+      }
+      return payload;
+    } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') {
+        throw new Error(
+          'AI image analysis timed out. Please try again or submit your complaint with manual details.',
+        );
+      }
+      throw err;
+    } finally {
+      clearTimeout(timeoutId);
+      inFlightAnalysisRequests.delete(imageData);
+    }
+  })();
+
+  inFlightAnalysisRequests.set(imageData, requestPromise);
+  return requestPromise;
 }
 
 export async function fetchComplaints(params?: {
@@ -230,24 +263,79 @@ export async function fetchImpactStats(): Promise<StatsResponse> {
   return (await res.json()) as StatsResponse;
 }
 
+const METRIC_CATEGORIES: ComplaintCategory[] = [
+  'Illegal Dumping',
+  'Overflowing Bins',
+  'Plastic Waste',
+  'Other',
+];
+
+const METRIC_LANGUAGES: ComplaintLanguage[] = ['en', 'te', 'hi'];
+
+export function buildMetricsFromRecords(
+  records: ComplaintRecord[],
+): DatasetMetrics {
+  const categoryMap = new Map<ComplaintCategory, number>();
+  for (const cat of METRIC_CATEGORIES) {
+    categoryMap.set(cat, 0);
+  }
+  const languageMap = new Map<ComplaintLanguage, number>();
+  for (const lang of METRIC_LANGUAGES) {
+    languageMap.set(lang, 0);
+  }
+
+  let submitted = 0;
+  let assigned = 0;
+  let inProgress = 0;
+  let resolved = 0;
+  let wasteVerified = 0;
+  let cleanFlagged = 0;
+  let uncertainFlagged = 0;
+
+  for (const rec of records) {
+    if (rec.status === 'Submitted') submitted++;
+    else if (rec.status === 'Assigned') assigned++;
+    else if (rec.status === 'In Progress') inProgress++;
+    else if (rec.status === 'Resolved') resolved++;
+
+    if (rec.aiClassification === 'WASTE') wasteVerified++;
+    else if (rec.aiClassification === 'CLEAN') cleanFlagged++;
+    else if (rec.aiClassification === 'UNCERTAIN') uncertainFlagged++;
+
+    categoryMap.set(rec.category, (categoryMap.get(rec.category) ?? 0) + 1);
+    languageMap.set(rec.language, (languageMap.get(rec.language) ?? 0) + 1);
+  }
+
+  return {
+    total: records.length,
+    submitted,
+    assigned,
+    inProgress,
+    resolved,
+    wasteVerified,
+    cleanFlagged,
+    uncertainFlagged,
+    byCategory: METRIC_CATEGORIES.map((category) => ({
+      category,
+      count: categoryMap.get(category) ?? 0,
+    })),
+    byLanguage: METRIC_LANGUAGES.map((language) => ({
+      language,
+      count: languageMap.get(language) ?? 0,
+    })),
+  };
+}
+
 export async function urlToJpegDataUrl(imageUrl: string): Promise<string> {
   const res = await fetch(imageUrl);
   if (!res.ok) {
     throw new Error('Could not load sample image.');
   }
   const blob = await res.blob();
-  return await new Promise<string>((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => {
-      if (typeof reader.result === 'string') {
-        resolve(reader.result);
-      } else {
-        reject(new Error('Failed to convert image to data URL.'));
-      }
-    };
-    reader.onerror = () => reject(new Error('File read error.'));
-    reader.readAsDataURL(blob);
+  const file = new File([blob], 'sample.jpg', {
+    type: blob.type || 'image/jpeg',
   });
+  return await processImageFileForPreview(file);
 }
 
 export function createBlurryDarkTestImage(): string {
@@ -274,3 +362,137 @@ export function createBlurryDarkTestImage(): string {
 
   return canvas.toDataURL('image/jpeg', 0.55);
 }
+
+const ALLOWED_IMAGE_MIME = new Set([
+  'image/jpeg',
+  'image/jpg',
+  'image/png',
+  'image/webp',
+]);
+
+const ALLOWED_IMAGE_EXT = /\.(jpe?g|png|webp)$/i;
+
+export async function processImageFileForPreview(file: File): Promise<string> {
+  const mime = (file.type || '').toLowerCase();
+  const hasAllowedMime = ALLOWED_IMAGE_MIME.has(mime);
+  const hasAllowedExt = ALLOWED_IMAGE_EXT.test(file.name || '');
+
+  // Android Chrome / content URIs may occasionally omit file.type; check extension as well
+  if (!hasAllowedMime && !(mime === '' && hasAllowedExt) && !hasAllowedExt) {
+    throw new Error(
+      'Unsupported image format. Please choose a JPG, JPEG, PNG, or WebP photo.',
+    );
+  }
+
+  if (file.size === 0) {
+    throw new Error('The selected image file appears to be empty.');
+  }
+
+  if (file.size > 25 * 1024 * 1024) {
+    throw new Error(
+      'Selected image exceeds 25 MB. Please choose a smaller photograph.',
+    );
+  }
+
+  const maxEdge = 1024;
+
+  // Prefer createImageBitmap with resize hints when available to avoid Android OOM on 12MP-50MP photos
+  if (typeof createImageBitmap === 'function') {
+    let probeBitmap: ImageBitmap | null = null;
+    let resizedBitmap: ImageBitmap | null = null;
+    try {
+      probeBitmap = await createImageBitmap(file);
+      const srcWidth = probeBitmap.width;
+      const srcHeight = probeBitmap.height;
+
+      if (srcWidth <= 0 || srcHeight <= 0) {
+        throw new Error('Image dimensions could not be read.');
+      }
+
+      const scale = Math.min(1, maxEdge / Math.max(srcWidth, srcHeight));
+      const targetWidth = Math.max(1, Math.round(srcWidth * scale));
+      const targetHeight = Math.max(1, Math.round(srcHeight * scale));
+
+      let drawSource: ImageBitmap = probeBitmap;
+      if (scale < 1) {
+        try {
+          const scaled = await createImageBitmap(file, {
+            resizeWidth: targetWidth,
+            resizeHeight: targetHeight,
+            resizeQuality: 'high',
+          });
+          resizedBitmap = scaled;
+          drawSource = scaled;
+          probeBitmap.close();
+          probeBitmap = null;
+        } catch {
+          // Keep original probeBitmap as drawSource
+        }
+      }
+
+      const canvas = document.createElement('canvas');
+      canvas.width = targetWidth;
+      canvas.height = targetHeight;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) {
+        throw new Error('Canvas context unavailable to prepare image preview.');
+      }
+      ctx.drawImage(drawSource, 0, 0, targetWidth, targetHeight);
+      const dataUrl = canvas.toDataURL('image/jpeg', 0.82);
+      if (!dataUrl.startsWith('data:image/')) {
+        throw new Error('Failed to encode image preview.');
+      }
+      return dataUrl;
+    } catch (err) {
+      // If createImageBitmap fails on a specific format/browser quirk, fall through to Image + ObjectURL
+      if (
+        err instanceof Error &&
+        /Unsupported|empty|exceeds|dimensions/i.test(err.message)
+      ) {
+        throw err;
+      }
+    } finally {
+      probeBitmap?.close();
+      resizedBitmap?.close();
+    }
+  }
+
+  // Fallback: Image + ObjectURL -> Canvas downscale
+  const objectUrl = URL.createObjectURL(file);
+  try {
+    const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+      const el = new Image();
+      el.onload = () => resolve(el);
+      el.onerror = () =>
+        reject(new Error('Could not decode the selected image file.'));
+      el.src = objectUrl;
+    });
+
+    const srcWidth = img.naturalWidth || img.width;
+    const srcHeight = img.naturalHeight || img.height;
+    if (srcWidth <= 0 || srcHeight <= 0) {
+      throw new Error('Selected image has invalid dimensions.');
+    }
+
+    const scale = Math.min(1, maxEdge / Math.max(srcWidth, srcHeight));
+    const targetWidth = Math.max(1, Math.round(srcWidth * scale));
+    const targetHeight = Math.max(1, Math.round(srcHeight * scale));
+
+    const canvas = document.createElement('canvas');
+    canvas.width = targetWidth;
+    canvas.height = targetHeight;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) {
+      throw new Error('Canvas context unavailable to prepare image preview.');
+    }
+    ctx.drawImage(img, 0, 0, targetWidth, targetHeight);
+    const dataUrl = canvas.toDataURL('image/jpeg', 0.82);
+    if (!dataUrl.startsWith('data:image/')) {
+      throw new Error('Failed to encode image preview.');
+    }
+    return dataUrl;
+  } finally {
+    URL.revokeObjectURL(objectUrl);
+  }
+}
+

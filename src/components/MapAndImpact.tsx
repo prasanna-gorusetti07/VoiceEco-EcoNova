@@ -8,7 +8,11 @@ import {
 } from 'lucide-react';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { formatLanguageName, formatTimestamp } from '../i18n/translations';
-import { fetchComplaints, fetchImpactStats } from '../services/api';
+import {
+  buildMetricsFromRecords,
+  fetchComplaints,
+  fetchImpactStats,
+} from '../services/api';
 import type {
   ComplaintRecord,
   DatasetMetrics,
@@ -74,6 +78,7 @@ export default function MapAndImpact({
   const [datasetFilter, setDatasetFilter] = useState<DatasetFilter>('combined');
   const [loading, setLoading] = useState(true);
   const [tileError, setTileError] = useState(false);
+  const [usingFallback, setUsingFallback] = useState(false);
 
   const mapContainerRef = useRef<HTMLDivElement | null>(null);
   const mapRef = useRef<L.Map | null>(null);
@@ -91,8 +96,17 @@ export default function MapAndImpact({
         fetchImpactStats().catch(() => null),
       ]);
       setComplaints(listRes.complaints);
+      setUsingFallback(listRes.usingLocalFallback);
       if (statsRes) {
         setStats(statsRes);
+      } else {
+        const real = listRes.complaints.filter((c) => !c.isDemo);
+        const demo = listRes.complaints.filter((c) => c.isDemo);
+        setStats({
+          storageMode: 'sqlite',
+          real: buildMetricsFromRecords(real),
+          demo: buildMetricsFromRecords(demo),
+        });
       }
     } finally {
       setLoading(false);
@@ -273,13 +287,13 @@ export default function MapAndImpact({
         <div
           role="group"
           aria-label="Filter map and metrics dataset"
-          className="inline-flex items-center p-1 bg-[#EBF0E6] rounded-xl border border-[#DCE2D4] self-start"
+          className="inline-flex flex-wrap items-center p-1 bg-[#EBF0E6] rounded-xl border border-[#DCE2D4] self-start max-w-full"
         >
           {(
             [
               { id: 'combined', label: 'All Records' },
-              { id: 'real', label: 'Real Submitted Only' },
-              { id: 'demo', label: 'Sample Data Only' },
+              { id: 'real', label: 'Real Only' },
+              { id: 'demo', label: 'Sample Only' },
             ] as const
           ).map((opt) => (
             <button
@@ -297,6 +311,12 @@ export default function MapAndImpact({
           ))}
         </div>
       </div>
+
+      {usingFallback && (
+        <div className="rounded-xl border border-[#FDE68A] bg-[#FFFBEB] px-4 py-3 text-xs sm:text-sm text-[#92400E]">
+          Database server unreachable — displaying local browser fallback records.
+        </div>
+      )}
 
       {/* Map + Hotspot Zones */}
       <section className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-stretch">

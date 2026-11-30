@@ -159,13 +159,13 @@ export default function OfficerDashboard({
         <div
           role="group"
           aria-label="Dataset filter"
-          className="inline-flex items-center p-1 bg-[#EBF0E6] rounded-xl border border-[#DCE2D4] self-start"
+          className="inline-flex flex-wrap items-center p-1 bg-[#EBF0E6] rounded-xl border border-[#DCE2D4] self-start max-w-full"
         >
           {(
             [
               { id: 'all', label: 'All Tickets' },
-              { id: 'real', label: 'Citizen Submitted' },
-              { id: 'demo', label: 'Sample Data' },
+              { id: 'real', label: 'Citizen Only' },
+              { id: 'demo', label: 'Sample Only' },
             ] as const
           ).map((opt) => (
             <button

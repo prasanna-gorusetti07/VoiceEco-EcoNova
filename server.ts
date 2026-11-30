@@ -69,6 +69,7 @@ async function startServer(): Promise<void> {
       const imageData = req.body?.imageData;
       if (typeof imageData !== 'string' || imageData.trim().length === 0) {
         res.status(400).json({
+          code: 'INVALID_IMAGE',
           error: 'Please upload a valid image before running AI analysis.',
         });
         return;
@@ -80,6 +81,43 @@ async function startServer(): Promise<void> {
       const errorObj = err as Error & { code?: string; status?: number };
       if (errorObj.code === 'AI_NOT_CONFIGURED') {
         res.status(503).json({
+          code: 'AI_NOT_CONFIGURED',
+          error: errorObj.message,
+          classification: 'UNCERTAIN',
+          headlineMessage:
+            'Unable to determine waste presence. Please upload a clearer image.',
+          isRealAI: false,
+        });
+        return;
+      }
+
+      if (errorObj.code === 'AI_TIMEOUT') {
+        res.status(504).json({
+          code: 'AI_TIMEOUT',
+          error: errorObj.message,
+          classification: 'UNCERTAIN',
+          headlineMessage:
+            'Unable to determine waste presence. Please upload a clearer image.',
+          isRealAI: false,
+        });
+        return;
+      }
+
+      if (errorObj.code === 'AI_QUOTA_EXCEEDED') {
+        res.status(429).json({
+          code: 'AI_QUOTA_EXCEEDED',
+          error: errorObj.message,
+          classification: 'UNCERTAIN',
+          headlineMessage:
+            'Unable to determine waste presence. Please upload a clearer image.',
+          isRealAI: false,
+        });
+        return;
+      }
+
+      if (errorObj.code === 'AI_KEY_INVALID') {
+        res.status(503).json({
+          code: 'AI_KEY_INVALID',
           error: errorObj.message,
           classification: 'UNCERTAIN',
           headlineMessage:
@@ -92,6 +130,7 @@ async function startServer(): Promise<void> {
       const message =
         errorObj.message || 'AI image analysis service encountered an error.';
       res.status(502).json({
+        code: 'AI_UPSTREAM_ERROR',
         error: message,
         classification: 'UNCERTAIN',
         headlineMessage:

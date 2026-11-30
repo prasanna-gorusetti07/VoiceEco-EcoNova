@@ -1,24 +1,34 @@
-import { GoogleGenAI, Type } from '@google/genai';
+import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
 import type { WasteAnalysisResult, WasteClassification } from '../src/types.ts';
 
 const SYSTEM_INSTRUCTION = `You are a strict civic sanitation visual verification model for VoiceEco.
-Inspect ONLY the actual pixels of the provided photograph. Do NOT assume garbage exists based on user expectations or text.
+Inspect ONLY the actual pixels of the provided photograph. Do NOT assume waste exists from external text or expectations.
 
-You MUST output one of exactly three classifications:
-1. "WASTE": Clear, unmistakable visible evidence of discarded human garbage or litter — such as discarded plastic bottles, snack wrappers, plastic carry bags, food waste, illegal garbage piles, scattered urban rubbish, or overflowing municipal garbage bins with trash spilling out.
-2. "CLEAN": The photograph is sufficiently clear and well-lit, and shows NO visible discarded garbage. Examples include clean paved roads, gardens, parks, buildings, trees, lawns, healthy plants, and normal urban or natural surroundings. CRITICAL: Do NOT confuse natural soil, tree shadows, rocks, gravel, dry autumn leaves, twigs, moss, or tree bark with discarded garbage unless clear man-made litter is visibly present.
-3. "UNCERTAIN": The photograph is too blurry, out of focus, severely underexposed/dark, heavily obstructed, or lacks sufficient visual clarity to reliably determine whether discarded waste is present.
+Classify the photograph into EXACTLY ONE of these three categories:
+
+1. "WASTE":
+   - Clear, unmistakable visible evidence of discarded human garbage or litter in the scene.
+   - Examples: discarded plastic bottles, snack/food wrappers, plastic bags, dumped household or construction rubbish piles, scattered street litter, food waste, or overflowing municipal garbage bins with trash spilling over the rim or piled around the base.
+
+2. "CLEAN":
+   - Sufficiently clear, well-lit photograph of an outdoor or public/civic location (e.g., paved road, street, sidewalk, park, garden, lawn, courtyard, residential/commercial exterior, or neat closed waste bin with no spilling trash) with NO visible discarded garbage or illegal dumping.
+   - CRITICAL FALSE-POSITIVE GUARD: Do NOT classify an image as WASTE merely because it contains natural soil, dirt, mud, shadows, rocks, gravel, dry leaves, fallen petals, twigs, tree bark, puddles, parked vehicles, buildings, fences, or clean bins.
+
+3. "UNCERTAIN":
+   - The photograph is blurry, out of focus, severely underexposed/dark, heavily obstructed, or too low-resolution to reliably verify whether discarded waste is present.
+   - ALSO classify as "UNCERTAIN" if the photograph is unrelated or non-environmental (e.g., indoor selfie/portrait, computer screenshot, chart/UI graphic, document/text page, blank wall, close-up of an unrelated indoor object, meme, or food plate) where outdoor/civic waste dumping cannot be determined.
 
 Rules:
 - Never default to WASTE when unsure; choose UNCERTAIN instead.
-- Never invent confidence percentages. For confidence, return "High", "Medium", or "Low" strictly reflecting visual clarity of the scene.
-- List only concrete visual objects actually observed in the photograph under visibleEvidence.`;
+- Never invent percentage accuracy scores. For confidence, return "High", "Medium", or "Low" strictly reflecting how clearly the scene supports your classification.
+- Under visibleEvidence, list 2 to 4 concise factual visual observations directly seen in the image pixels.`;
 
 const RESPONSE_SCHEMA = {
   type: Type.OBJECT,
   properties: {
     classification: {
       type: Type.STRING,
+      enum: ['WASTE', 'CLEAN', 'UNCERTAIN'],
       description: 'Must be exactly WASTE, CLEAN, or UNCERTAIN.',
     },
     visibleEvidence: {
@@ -34,12 +44,15 @@ const RESPONSE_SCHEMA = {
     },
     confidence: {
       type: Type.STRING,
+      enum: ['High', 'Medium', 'Low'],
       description:
         'Qualitative visual clarity confidence: High, Medium, or Low.',
     },
   },
   required: ['classification', 'visibleEvidence', 'explanation'],
 };
+
+const PER_ATTEMPT_TIMEOUT_MS = 20_000;
 
 export function isGeminiConfigured(): boolean {
   const key = process.env.GEMINI_API_KEY?.trim();
@@ -59,6 +72,10 @@ function parseDataUrl(dataUrl: string): { mimeType: string; base64: string } {
     match[1].toLowerCase() === 'image/jpg' ? 'image/jpeg' : match[1].toLowerCase();
   const base64 = match[2];
 
+  if (base64.length === 0) {
+    throw new Error('Uploaded image data is empty.');
+  }
+
   // Roughly ~5.5MB binary cap (~7.5M base64 chars)
   if (base64.length > 7_500_000) {
     throw new Error('Image exceeds maximum 5 MB upload size.');
@@ -77,8 +94,65 @@ function headlineForClassification(classification: WasteClassification): string 
   return 'Visible evidence of discarded waste detected.';
 }
 
+async function withTimeout<T>(promise: Promise<T>, timeoutMs: number): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => {
+          const timeoutErr = new Error(
+            'AI image analysis timed out. Please try again with a smaller or clearer image.',
+          );
+          (timeoutErr as Error & { code?: string }).code = 'AI_TIMEOUT';
+          reject(timeoutErr);
+        }, timeoutMs);
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+function normalizeGeminiError(err: unknown): Error & { code?: string } {
+  const existing = err as Error & { code?: string };
+  if (
+    existing?.code === 'AI_NOT_CONFIGURED' ||
+    existing?.code === 'AI_TIMEOUT'
+  ) {
+    return existing;
+  }
+
+  const rawMsg = existing?.message || String(err);
+
+  if (/429|RESOURCE_EXHAUSTED|quota/i.test(rawMsg)) {
+    const out = new Error(
+      'AI verification quota or rate limit reached for the configured Gemini API key. You can still submit your complaint manually.',
+    ) as Error & { code?: string };
+    out.code = 'AI_QUOTA_EXCEEDED';
+    return out;
+  }
+
+  if (/API_KEY_INVALID|PERMISSION_DENIED|401|403/i.test(rawMsg)) {
+    const out = new Error(
+      'Gemini API key is invalid or lacks permission. Please verify GEMINI_API_KEY on the server.',
+    ) as Error & { code?: string };
+    out.code = 'AI_KEY_INVALID';
+    return out;
+  }
+
+  const out = new Error(
+    rawMsg.startsWith('{')
+      ? 'AI vision service returned an upstream error. Please try again shortly.'
+      : rawMsg,
+  ) as Error & { code?: string };
+  out.code = 'AI_UPSTREAM_ERROR';
+  return out;
+}
+
 export async function analyzeWasteImage(
   imageDataUrl: string,
+  options?: { timeoutMs?: number },
 ): Promise<WasteAnalysisResult> {
   if (!isGeminiConfigured()) {
     const err = new Error(
@@ -89,6 +163,7 @@ export async function analyzeWasteImage(
   }
 
   const { mimeType, base64 } = parseDataUrl(imageDataUrl);
+  const timeoutMs = options?.timeoutMs ?? PER_ATTEMPT_TIMEOUT_MS;
 
   const ai = new GoogleGenAI({
     apiKey: process.env.GEMINI_API_KEY!.trim(),
@@ -101,45 +176,53 @@ export async function analyzeWasteImage(
 
   let response;
   let lastError: unknown;
-  for (let attempt = 0; attempt < 3; attempt++) {
+  // Fast low-latency vision classification with max 1 retry on transient 5xx network errors
+  for (let attempt = 0; attempt < 2; attempt++) {
     try {
-      response = await ai.models.generateContent({
-        model: 'gemini-4-hydrogen',
-        contents: {
-          parts: [
-            {
-              inlineData: {
-                mimeType,
-                data: base64,
+      response = await withTimeout(
+        ai.models.generateContent({
+          model: 'gemini-3.1-flash-lite',
+          contents: {
+            parts: [
+              {
+                inlineData: {
+                  mimeType,
+                  data: base64,
+                },
               },
-            },
-            {
-              text: 'Analyze this photograph carefully and classify it as WASTE, CLEAN, or UNCERTAIN based strictly on visible evidence.',
-            },
-          ],
-        },
-        config: {
-          systemInstruction: SYSTEM_INSTRUCTION,
-          responseMimeType: 'application/json',
-          responseSchema: RESPONSE_SCHEMA,
-        },
-      });
+              {
+                text: 'Inspect this image carefully and classify it as WASTE, CLEAN, or UNCERTAIN based strictly on visible evidence.',
+              },
+            ],
+          },
+          config: {
+            systemInstruction: SYSTEM_INSTRUCTION,
+            thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL },
+            responseMimeType: 'application/json',
+            responseSchema: RESPONSE_SCHEMA,
+          },
+        }),
+        timeoutMs,
+      );
       break;
     } catch (err) {
       lastError = err;
-      const msg = err instanceof Error ? err.message : String(err);
-      const isClientFatal = /API_KEY_INVALID|PERMISSION_DENIED|400|403/i.test(msg);
-      if (isClientFatal || attempt === 2) {
-        throw err;
+      const errWithCode = err as Error & { code?: string };
+      const msg = errWithCode.message || String(err);
+      const isNonRetryable =
+        errWithCode.code === 'AI_TIMEOUT' ||
+        /429|RESOURCE_EXHAUSTED|quota|API_KEY_INVALID|PERMISSION_DENIED|400|401|403|404/i.test(
+          msg,
+        );
+      if (isNonRetryable || attempt === 1) {
+        throw normalizeGeminiError(err);
       }
-      await new Promise((r) => setTimeout(r, 600 * (attempt + 1)));
+      await new Promise((r) => setTimeout(r, 350));
     }
   }
 
   if (!response) {
-    throw lastError instanceof Error
-      ? lastError
-      : new Error('Vision model request failed after retries.');
+    throw normalizeGeminiError(lastError);
   }
 
   const rawText = response.text?.trim();

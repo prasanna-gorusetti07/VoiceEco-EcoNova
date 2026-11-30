@@ -23,6 +23,7 @@ import {
   analyzeWastePhoto,
   createBlurryDarkTestImage,
   fetchComplaints,
+  processImageFileForPreview,
   submitComplaint,
   urlToJpegDataUrl,
 } from '../services/api';
@@ -32,6 +33,40 @@ import type {
   ComplaintRecord,
   WasteAnalysisResult,
 } from '../types';
+
+const REPORT_DRAFT_STORAGE_KEY = 'voiceeco_report_draft_v1';
+
+interface ReportDraft {
+  language?: ComplaintLanguage;
+  category?: ComplaintCategory;
+  description?: string;
+  locationText?: string;
+  latitude?: number | null;
+  longitude?: number | null;
+  imageData?: string | null;
+  imageLabel?: string | null;
+  analysisResult?: WasteAnalysisResult | null;
+  reviewAcknowledged?: boolean;
+}
+
+function readReportDraft(): ReportDraft | null {
+  try {
+    const raw = sessionStorage.getItem(REPORT_DRAFT_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as ReportDraft;
+    return parsed && typeof parsed === 'object' ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+function clearReportDraftStorage(): void {
+  try {
+    sessionStorage.removeItem(REPORT_DRAFT_STORAGE_KEY);
+  } catch {
+    // Ignore storage cleanup errors
+  }
+}
 
 interface CitizenDashboardProps {
   aiConfigured: boolean | null;
@@ -102,23 +137,50 @@ export default function CitizenDashboard({
   onTrackComplaint,
   onComplaintCreated,
 }: CitizenDashboardProps) {
-  const [language, setLanguage] = useState<ComplaintLanguage>('en');
-  const [category, setCategory] = useState<ComplaintCategory>('Overflowing Bins');
-  const [description, setDescription] = useState('');
-  const [locationText, setLocationText] = useState('');
-  const [latitude, setLatitude] = useState<number | null>(null);
-  const [longitude, setLongitude] = useState<number | null>(null);
+  const [initialDraft] = useState<ReportDraft | null>(() => readReportDraft());
+
+  const [language, setLanguage] = useState<ComplaintLanguage>(
+    initialDraft?.language ?? 'en',
+  );
+  const [category, setCategory] = useState<ComplaintCategory>(
+    initialDraft?.category ?? 'Overflowing Bins',
+  );
+  const [description, setDescription] = useState(
+    initialDraft?.description ?? '',
+  );
+  const [locationText, setLocationText] = useState(
+    initialDraft?.locationText ?? '',
+  );
+  const [latitude, setLatitude] = useState<number | null>(
+    initialDraft?.latitude ?? null,
+  );
+  const [longitude, setLongitude] = useState<number | null>(
+    initialDraft?.longitude ?? null,
+  );
   const [gpsLoading, setGpsLoading] = useState(false);
   const [gpsStatus, setGpsStatus] = useState<string | null>(null);
 
-  const [imageData, setImageData] = useState<string | null>(null);
-  const [imageLabel, setImageLabel] = useState<string | null>(null);
+  const [imageData, setImageData] = useState<string | null>(
+    initialDraft?.imageData ?? null,
+  );
+  const [imageLabel, setImageLabel] = useState<string | null>(
+    initialDraft?.imageLabel ?? null,
+  );
+  const [imageProcessing, setImageProcessing] = useState(false);
+  const [imageUploadError, setImageUploadError] = useState<string | null>(null);
   const [analyzingImage, setAnalyzingImage] = useState(false);
+  const [analyzedImageData, setAnalyzedImageData] = useState<string | null>(
+    initialDraft?.analysisResult && initialDraft?.imageData
+      ? initialDraft.imageData
+      : null,
+  );
   const [analysisResult, setAnalysisResult] = useState<WasteAnalysisResult | null>(
-    null,
+    initialDraft?.analysisResult ?? null,
   );
   const [analysisError, setAnalysisError] = useState<string | null>(null);
-  const [reviewAcknowledged, setReviewAcknowledged] = useState(false);
+  const [reviewAcknowledged, setReviewAcknowledged] = useState(
+    initialDraft?.reviewAcknowledged ?? false,
+  );
 
   const [speechSupported, setSpeechSupported] = useState(false);
   const [listening, setListening] = useState(false);
@@ -136,7 +198,8 @@ export default function CitizenDashboard({
   const [recentLoading, setRecentLoading] = useState(true);
   const [recentFallback, setRecentFallback] = useState(false);
 
-  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const galleryInputRef = useRef<HTMLInputElement | null>(null);
+  const cameraInputRef = useRef<HTMLInputElement | null>(null);
   const copy = LANGUAGE_COPY[language];
 
   useEffect(() => {
@@ -155,6 +218,49 @@ export default function CitizenDashboard({
       }
     };
   }, []);
+
+  useEffect(() => {
+    try {
+      const hasDraftContent =
+        Boolean(description.trim()) ||
+        Boolean(locationText.trim()) ||
+        Boolean(imageData) ||
+        latitude !== null ||
+        longitude !== null;
+
+      if (!hasDraftContent) {
+        clearReportDraftStorage();
+        return;
+      }
+
+      const draft: ReportDraft = {
+        language,
+        category,
+        description,
+        locationText,
+        latitude,
+        longitude,
+        imageData,
+        imageLabel,
+        analysisResult,
+        reviewAcknowledged,
+      };
+      sessionStorage.setItem(REPORT_DRAFT_STORAGE_KEY, JSON.stringify(draft));
+    } catch {
+      // If sessionStorage quota is exceeded on very small devices, keep working in memory
+    }
+  }, [
+    language,
+    category,
+    description,
+    locationText,
+    latitude,
+    longitude,
+    imageData,
+    imageLabel,
+    analysisResult,
+    reviewAcknowledged,
+  ]);
 
   async function loadRecentComplaints() {
     setRecentLoading(true);
@@ -272,35 +378,46 @@ export default function CitizenDashboard({
     );
   }
 
-  function handleFileSelected(file: File | null) {
+  async function handleFileSelected(file: File | null) {
     if (!file) return;
-    if (!['image/jpeg', 'image/png', 'image/webp'].includes(file.type)) {
-      setAnalysisError('Please upload a JPEG, PNG, or WebP photograph.');
-      return;
-    }
-    if (file.size > 5 * 1024 * 1024) {
-      setAnalysisError('Image exceeds 5 MB limit. Please pick a smaller file.');
-      return;
-    }
 
-    const reader = new FileReader();
-    reader.onload = () => {
-      if (typeof reader.result === 'string') {
-        setImageData(reader.result);
-        setImageLabel(file.name);
-        setAnalysisResult(null);
-        setAnalysisError(null);
-        setReviewAcknowledged(false);
-      }
-    };
-    reader.onerror = () => {
-      setAnalysisError('Failed to read selected image file.');
-    };
-    reader.readAsDataURL(file);
+    setImageProcessing(true);
+    setImageUploadError(null);
+    setAnalysisError(null);
+    setFormError(null);
+
+    try {
+      const processedDataUrl = await processImageFileForPreview(file);
+      setImageData(processedDataUrl);
+      setImageLabel(file.name || 'Selected gallery photo');
+      setAnalyzedImageData(null);
+      setAnalysisResult(null);
+      setAnalysisError(null);
+      setImageUploadError(null);
+      setReviewAcknowledged(false);
+    } catch (err) {
+      setImageUploadError(
+        err instanceof Error
+          ? err.message
+          : 'Unable to process the selected image. Please choose a valid JPG, JPEG, PNG, or WebP photo.',
+      );
+    } finally {
+      setImageProcessing(false);
+    }
+  }
+
+  function handleFileInputChange(e: React.ChangeEvent<HTMLInputElement>) {
+    e.stopPropagation();
+    const selected = e.currentTarget.files?.[0] ?? null;
+    // Reset input value so selecting the same photo again triggers onChange cleanly
+    e.currentTarget.value = '';
+    void handleFileSelected(selected);
   }
 
   async function loadSamplePhoto(sample: (typeof SAMPLE_TEST_PHOTOS)[number]) {
+    setImageUploadError(null);
     setAnalysisError(null);
+    setAnalyzedImageData(null);
     setAnalysisResult(null);
     setReviewAcknowledged(false);
 
@@ -318,7 +435,7 @@ export default function CitizenDashboard({
         setImageLabel(`Test Sample: ${sample.label}`);
       }
     } catch (err) {
-      setAnalysisError(
+      setImageUploadError(
         err instanceof Error ? err.message : 'Could not load sample image.',
       );
     }
@@ -330,19 +447,30 @@ export default function CitizenDashboard({
       return;
     }
 
+    // Prevent duplicate API requests while in-flight or already analyzed for the exact same upload
+    if (analyzingImage) {
+      return;
+    }
+    if (analysisResult && analyzedImageData === imageData) {
+      return;
+    }
+
+    const targetImage = imageData;
     setAnalyzingImage(true);
     setAnalysisError(null);
     setAnalysisResult(null);
     setReviewAcknowledged(false);
 
     try {
-      const result = await analyzeWastePhoto(imageData);
+      const result = await analyzeWastePhoto(targetImage);
+      setAnalyzedImageData(targetImage);
       setAnalysisResult(result);
     } catch (err) {
+      setAnalyzedImageData(null);
       setAnalysisError(
         err instanceof Error
           ? err.message
-          : 'AI vision analysis failed. Please upload a clearer photo or try again.',
+          : 'AI vision analysis service is unavailable. Please try again or submit manually.',
       );
     } finally {
       setAnalyzingImage(false);
@@ -352,11 +480,16 @@ export default function CitizenDashboard({
   function clearPhoto() {
     setImageData(null);
     setImageLabel(null);
+    setImageUploadError(null);
+    setAnalyzedImageData(null);
     setAnalysisResult(null);
     setAnalysisError(null);
     setReviewAcknowledged(false);
-    if (fileInputRef.current) {
-      fileInputRef.current.value = '';
+    if (galleryInputRef.current) {
+      galleryInputRef.current.value = '';
+    }
+    if (cameraInputRef.current) {
+      cameraInputRef.current.value = '';
     }
   }
 
@@ -412,6 +545,7 @@ export default function CitizenDashboard({
       setLongitude(null);
       setGpsStatus(null);
       clearPhoto();
+      clearReportDraftStorage();
       onComplaintCreated();
       await loadRecentComplaints();
     } catch (err) {
@@ -673,32 +807,72 @@ export default function CitizenDashboard({
               )}
             </div>
 
+            {/* Dedicated Gallery file input (no capture attribute so Android Chrome opens Photo Gallery cleanly) */}
             <input
-              ref={fileInputRef}
+              ref={galleryInputRef}
               type="file"
-              accept="image/jpeg,image/png,image/webp"
-              capture="environment"
-              onChange={(e) => handleFileSelected(e.target.files?.[0] ?? null)}
+              accept="image/jpeg,image/jpg,image/png,image/webp,.jpg,.jpeg,.png,.webp"
+              onChange={handleFileInputChange}
+              onClick={(e) => e.stopPropagation()}
               className="hidden"
             />
 
-            {!imageData ? (
+            {/* Optional direct Camera capture input */}
+            <input
+              ref={cameraInputRef}
+              type="file"
+              accept="image/jpeg,image/jpg,image/png,image/webp,.jpg,.jpeg,.png"
+              capture="environment"
+              onChange={handleFileInputChange}
+              onClick={(e) => e.stopPropagation()}
+              className="hidden"
+            />
+
+            {imageProcessing ? (
+              <div className="rounded-xl border border-[#DCE2D4] bg-[#FAFBF8] p-8 text-center">
+                <Loader2 className="w-7 h-7 animate-spin text-[#047857] mx-auto mb-2" />
+                <p className="text-sm font-medium text-[#123524]">
+                  Preparing photograph preview...
+                </p>
+                <p className="text-xs text-[#66756B] mt-1">
+                  Optimizing image resolution for mobile display
+                </p>
+              </div>
+            ) : !imageData ? (
               <div className="rounded-xl border-2 border-dashed border-[#CFD8C6] bg-[#FAFBF8] p-6 text-center">
                 <Upload className="w-7 h-7 text-[#047857] mx-auto mb-2" />
                 <p className="text-sm font-medium text-[#123524] mb-1">
-                  Upload a scene photo or capture with camera
+                  Choose a photo from your gallery or take a new photo
                 </p>
                 <p className="text-xs text-[#66756B] mb-4">
-                  JPEG, PNG, or WebP up to 5 MB
+                  Supports JPG, JPEG, PNG, and WebP photos (preview works offline without AI key)
                 </p>
-                <button
-                  type="button"
-                  onClick={() => fileInputRef.current?.click()}
-                  className="min-h-[44px] px-4 py-2 rounded-xl bg-white border border-[#CFD8C6] hover:bg-[#F2F4EC] text-sm font-semibold text-[#123524] inline-flex items-center gap-2 cursor-pointer"
-                >
-                  <Camera className="w-4 h-4 text-[#047857]" />
-                  <span>Choose or Capture Photo</span>
-                </button>
+                <div className="flex flex-wrap items-center justify-center gap-2.5">
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      galleryInputRef.current?.click();
+                    }}
+                    className="min-h-[44px] px-4 py-2 rounded-xl bg-white border border-[#CFD8C6] hover:bg-[#F2F4EC] text-sm font-semibold text-[#123524] inline-flex items-center gap-2 cursor-pointer"
+                  >
+                    <Upload className="w-4 h-4 text-[#047857]" />
+                    <span>Choose from Gallery</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      cameraInputRef.current?.click();
+                    }}
+                    className="min-h-[44px] px-4 py-2 rounded-xl bg-white border border-[#CFD8C6] hover:bg-[#F2F4EC] text-sm font-semibold text-[#123524] inline-flex items-center gap-2 cursor-pointer"
+                  >
+                    <Camera className="w-4 h-4 text-[#047857]" />
+                    <span>Take Photo</span>
+                  </button>
+                </div>
               </div>
             ) : (
               <div className="space-y-4">
@@ -716,6 +890,18 @@ export default function CitizenDashboard({
                   <div className="flex flex-wrap items-center gap-2">
                     <button
                       type="button"
+                      onClick={(e) => {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        galleryInputRef.current?.click();
+                      }}
+                      className="min-h-[40px] px-3 py-2 rounded-xl border border-[#CFD8C6] text-xs font-semibold text-[#123524] hover:bg-[#F2F4EC] inline-flex items-center gap-1.5 cursor-pointer"
+                    >
+                      <Upload className="w-3.5 h-3.5 text-[#047857]" />
+                      <span>Change Photo</span>
+                    </button>
+                    <button
+                      type="button"
                       onClick={clearPhoto}
                       className="min-h-[40px] px-3 py-2 rounded-xl border border-[#CFD8C6] text-xs font-semibold text-[#435248] hover:bg-[#F2F4EC] inline-flex items-center gap-1.5 cursor-pointer"
                     >
@@ -725,13 +911,21 @@ export default function CitizenDashboard({
                     <button
                       type="button"
                       onClick={runWasteAnalysis}
-                      disabled={analyzingImage}
-                      className="min-h-[40px] px-4 py-2 rounded-xl bg-[#123524] hover:bg-[#1B4332] text-white text-xs font-semibold inline-flex items-center gap-2 cursor-pointer disabled:opacity-60"
+                      disabled={
+                        analyzingImage ||
+                        (Boolean(analysisResult) && analyzedImageData === imageData)
+                      }
+                      className="min-h-[40px] px-4 py-2 rounded-xl bg-[#123524] hover:bg-[#1B4332] text-white text-xs font-semibold inline-flex items-center gap-2 cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed"
                     >
                       {analyzingImage ? (
                         <>
                           <Loader2 className="w-4 h-4 animate-spin" />
-                          <span>Inspecting Pixels...</span>
+                          <span>Analyzing image...</span>
+                        </>
+                      ) : analysisResult && analyzedImageData === imageData ? (
+                        <>
+                          <CheckCircle2 className="w-4 h-4 text-[#D9F99D]" />
+                          <span>Image Analyzed</span>
                         </>
                       ) : (
                         <>
@@ -741,6 +935,34 @@ export default function CitizenDashboard({
                       )}
                     </button>
                   </div>
+                </div>
+
+                {analyzingImage && (
+                  <div
+                    role="status"
+                    aria-live="polite"
+                    className="rounded-xl border border-[#DCE2D4] bg-[#FAFBF8] px-4 py-3 flex items-center gap-3"
+                  >
+                    <Loader2 className="w-4 h-4 animate-spin text-[#047857] shrink-0" />
+                    <p className="text-xs sm:text-sm font-medium text-[#123524]">
+                      Analyzing image... Inspecting uploaded photograph pixels for visible waste.
+                    </p>
+                  </div>
+                )}
+              </div>
+            )}
+
+            {imageUploadError && (
+              <div
+                role="alert"
+                className="mt-4 rounded-xl border border-[#FECACA] bg-[#FEF2F2] p-4 flex items-start gap-3"
+              >
+                <AlertTriangle className="w-5 h-5 text-[#DC2626] shrink-0 mt-0.5" />
+                <div>
+                  <p className="text-sm font-semibold text-[#991B1B]">
+                    Image Could Not Be Processed
+                  </p>
+                  <p className="text-xs text-[#7F1D1D] mt-1">{imageUploadError}</p>
                 </div>
               </div>
             )}
